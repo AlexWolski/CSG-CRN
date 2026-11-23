@@ -18,7 +18,7 @@ from losses.loss import Loss
 from losses.reconstruction_loss import ReconstructionLoss
 from view_sdf import SdfModelViewer
 from utilities.constants import SEPARATE_PARAMS, INIT_RECON, NEAR_SURFACE_SAMPLE_FACTOR
-from utilities.csg_model import CSGModel, get_primitive_name, get_operation_name, add_sdf, subtract_sdf
+from utilities.csg_model import CSGModel, MAX_SDF_VALUE, get_primitive_name, get_operation_name, add_sdf, subtract_sdf
 from utilities.data_augmentation import RotationAxis
 from utilities.data_processing import NEAR_SURFACE_FOLDER, SURFACE_FOLDER, UNIFORM_FOLDER
 from utilities.device_utils import get_device
@@ -38,6 +38,7 @@ def options():
 	parser.add_argument('--num_cascades', type=int, help='Number of refinement passes before back-propagating. Total generated primitives = num_prims + (num_prims * num_cascades)')
 	parser.add_argument('--test_time_optimize', type=int, default=0, help='Number of steps to fine-tune the model on the input before reconstructing it. Only supports SDF dataset directory inputs.')
 	parser.add_argument('--export_model_params', type=str, help='Save the test time optimized model parameters to file.')
+	parser.add_argument('--no_prune', default=False, action='store_true', help='Disable primitive pruning post-processing. By default, primitives that harm or don\'t increase accuracy are omitted.')
 	parser.add_argument('--num_acc_points', type=int, default=30000, help='Number of points to use when computing accuracy.')
 	parser.add_argument('--recon_resolution', type=int, default=256, help='Voxel resolution to use for the marching cubes algorithm when computing accuracy.')
 	parser.add_argument('--num_view_points', type=int, default=10000, help='Number of points to visualize the output.')
@@ -200,7 +201,7 @@ def model_inference(model, saved_args, init_model_state_dict, prev_cascades_list
 	csg_model = None
 
 	if saved_args.cascade_training_mode == INIT_RECON:
-		# Run a forward pass on the inital reconstruciton model.
+		# Run a forward pass on the initial reconstruction model.
 		current_state_dict = copy.deepcopy(model.state_dict())
 		model.load_state_dict(init_model_state_dict, strict=False)
 		csg_model = model.forward_step(near_surface_samples, uniform_samples)
@@ -213,18 +214,96 @@ def model_inference(model, saved_args, init_model_state_dict, prev_cascades_list
 		return model.forward_cascade(near_surface_samples, uniform_samples, saved_args.num_cascades, csg_model)
 
 
+# Perform a batched loss computation for all permutations of pruning one primitive.
+def _compute_pruned_losses(primitive_distances, csg_commands, target_distances, kept_prims, prune_candidates, loss_func):
+	# One full reconstruction plus a reconstruction with each primitive in `prune_candidates` omitted.
+	num_permutations = len(prune_candidates) + 1
+	# Tensor of max value SDF distances for primitives to be applied to.
+	distances = torch.full((num_permutations, target_distances.size(-1)), MAX_SDF_VALUE, device=target_distances.device)
+
+	# Iterate through all primitives to build the SDF point cloud for all permutations.
+	for index in kept_prims:
+		# Boolean mask determines which primitives to add to the current reconstruction.
+		primitive_mask = torch.ones(num_permutations, 1, dtype=torch.bool, device=target_distances.device)
+
+		# Omit one primitive per loop. Add 1 to the index so that the first row represents a full reconstruction with all primitives.
+		if index in prune_candidates:
+			primitive_mask[prune_candidates.index(index) + 1] = False
+
+		# Apply a primitive operation for all permutations in `distances` at once.
+		combined_distances = CSGModel.apply_operation(distances, primitive_distances[index], csg_commands[index], training=False)
+		distances = torch.where(primitive_mask, combined_distances, distances)
+
+	# Compute losses in one batch.
+	losses = loss_func(target_distances.expand_as(distances), distances).mean(dim=-1)
+
+	# The first tuple element is the float loss for all primitives in `kept_prims`.
+	# The second tuple element is the list of losses for each permutation of a single pruned primitive.
+	return (losses[0], losses[1:])
+
+
+# Remove primitives from a CSG reconstruction that don't contribute to the loss.
+def prune_csg_model(csg_model, target_samples, loss_metric):
+	target_points = target_samples[..., :3]
+	target_distances = target_samples[..., 3]
+	primitive_distances = []
+
+	# Sample the output CSG model and save distances to each separate primitive without operations applied.
+	CSGModel.sample_csg_commands(target_points, csg_model.csg_commands, out_primitive_samples=primitive_distances, training=False)
+
+	# Instantiate the loss function used for training. This is the metric used to prune primitives.
+	loss_func = ReconstructionLoss(loss_metric).loss_func
+	# Indices of primitives that have not been pruned (omitted.)
+	kept_prims = list(range(csg_model.num_commands))
+
+	changed = True
+
+	while changed:
+		changed = False
+		# Primitives to test for pruning. Order is reversed so primitives predicted latest are pruned first.
+		prune_candidates = list(reversed(kept_prims))
+
+		while prune_candidates and len(kept_prims) > 1:
+			# Compute the loss for the full reconstruction of `kept_prims`, and a loss for each primitive in `prune_candidates` omitted.
+			(current_loss, candidate_losses_list) = _compute_pruned_losses(primitive_distances, csg_model.csg_commands, target_distances, kept_prims, prune_candidates, loss_func)
+			# List of primitives that would improve reconstruction loss if pruned.
+			improved_prune_list = (candidate_losses_list <= current_loss).tolist()
+
+			# The pruning is complete once removing any of the primitives stops improving the loss.
+			if True not in improved_prune_list:
+				break
+
+			# If valid pruning candidates are found, remove the first primitive that improves loss when omitted.
+			first_accepted = improved_prune_list.index(True)
+			kept_prims.remove(prune_candidates[first_accepted])
+			prune_candidates = prune_candidates[first_accepted + 1:]
+			changed = True
+
+	# Update the CSG model with the newly filtered primitives and commands.
+	kept_commands = []
+
+	for index in kept_prims:
+		kept_commands.append(csg_model.csg_commands[index])
+
+	csg_model.csg_commands = kept_commands
+	csg_model.num_commands = len(kept_commands)
+	return csg_model
+
+
+# Optimize trained model on a single input shape sample.
 def test_time_optimize(model, input_file, args, saved_args, device, near_surface_samples, uniform_samples, surface_points):
+	# Configure model to train on one input sample.
 	file_rel_path = os.path.relpath(input_file, os.path.join(args.input_file, SURFACE_FOLDER))
 	loss_samples = torch.from_numpy(np.load(os.path.join(args.input_file, UNIFORM_FOLDER, file_rel_path))).unsqueeze(0).to(device)
 	loss_func = Loss(saved_args.loss_metric, loss_samples.size(1) // NEAR_SURFACE_SAMPLE_FACTOR, saved_args.num_prims, saved_args.spread_loss_weight, saved_args.clamp_dist, saved_args.excess_loss_weight, saved_args.loss_sampling_method, saved_args.surface_uniform_ratio, saved_args.residual_only_training, saved_args.local_loss_weight, saved_args.local_loss_dist)
 	data_sample = (uniform_samples, uniform_samples, near_surface_samples, loss_samples, surface_points[:, :saved_args.num_val_acc_points], None, None)
+	# Repeat the input sample to provide the model more training steps.
+	data_sample = [data_sample] * args.test_time_optimize
 
+	# Copy, train, and return the optimized model.
 	model = copy.deepcopy(model)
 	TrainStep.initialize(model, loss_func, saved_args.enable_amp, saved_args.residual_only_training)
-	train_one_epoch(model, init_optimizer(model, 1e-4), torch.amp.GradScaler(enabled=saved_args.enable_amp), [data_sample] * args.test_time_optimize, saved_args.num_cascades, saved_args, device, 'Test Time Optimization')
-
-	if args.export_model_params:
-		save_model(model, saved_args, None, None, args.export_model_params)
+	train_one_epoch(model, init_optimizer(model, 1e-4), torch.amp.GradScaler(enabled=saved_args.enable_amp), data_sample, saved_args.num_cascades, saved_args, device, 'Test Time Optimization')
 
 	return model.eval()
 
@@ -233,12 +312,22 @@ def construct_csg_model(model, input_file, args, saved_args, device, init_model_
 	if str(input_file).endswith('.npy'):
 		target_mesh, uniform_samples, near_surface_samples, surface_points = load_dataset_samples(args.input_file, input_file, saved_args, args.num_acc_points, device)
 
+		# Fine tune the model by training on the input sample when enabled.
 		if args.test_time_optimize:
 			model = test_time_optimize(model, input_file, args, saved_args, device, near_surface_samples, uniform_samples, surface_points)
+
+			# Save the test time trained model to disk when configured.
+			if args.export_model_params:
+				save_model(model, saved_args, None, None, args.export_model_params)
 	else:
 		target_mesh, uniform_samples, near_surface_samples, surface_points = load_mesh_and_samples(input_file, saved_args, args.num_acc_points, device)
 
-	csg_model = model_inference(model, saved_args, init_model_state_dict, prev_cascades_list, near_surface_samples, uniform_samples)
+	with torch.no_grad():
+		csg_model = model_inference(model, saved_args, init_model_state_dict, prev_cascades_list, near_surface_samples, uniform_samples)
+
+	if not args.no_prune:
+		csg_model = prune_csg_model(csg_model, near_surface_samples, saved_args.loss_metric)
+
 	recon_mesh = csg_to_mesh(csg_model, args.recon_resolution)[0]
 
 	# Pretty print csg commands

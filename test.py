@@ -14,7 +14,7 @@ from torch.utils.data import Subset
 from tqdm import tqdm
 from wakepy import keep
 from losses.reconstruction_loss import ReconstructionLoss
-from reconstruct import load_mesh_and_samples, load_model, model_inference
+from reconstruct import load_mesh_and_samples, load_model, model_inference, prune_csg_model
 from utilities.accuracy_metrics import EMD, compute_chamfer_distance, compute_iou
 from utilities.csg_to_mesh import csg_to_mesh
 from utilities.data_augmentation import RotationAxis
@@ -39,6 +39,7 @@ def options():
 	parser.add_argument('--recon_resolution', type=int, default=512, help='Voxel resolution to use for the marching cubes algorithm when computing accuracy.')
 	parser.add_argument('--device', type=str.lower, default=[], nargs='*', help='Select one or more CUDA devices. Select "all" to use all available cuda devices.')
 	parser.add_argument('--seed', type=int, default=None, help='PRNG seed supplied to make testing results deterministic and comparable..')
+	parser.add_argument('--no_prune', default=False, action='store_true', help='Disable primitive pruning post-processing. By default, primitives that harm or don\'t increase accuracy are omitted.')
 
 	args = parser.parse_args()
 
@@ -60,7 +61,7 @@ def options():
 	return args
 
 
-def test_worker(worker_index, devices, model_params, num_acc_points, num_cascades, recon_resolution, sample_splits, seed, result_queue=None):
+def test_worker(worker_index, devices, model_params, num_acc_points, num_cascades, recon_resolution, sample_splits, seed, no_prune, result_queue=None):
 	device = devices[worker_index]
 	test_samples = sample_splits[worker_index]
 
@@ -88,6 +89,10 @@ def test_worker(worker_index, devices, model_params, num_acc_points, num_cascade
 			# Reconstruct sample and generate a mesh.
 			target_mesh, uniform_samples, near_surface_samples, surface_points = load_mesh_and_samples(sample_file, saved_args, num_acc_points, device)
 			csg_model = model_inference(model, saved_args, init_model_state_dict, prev_cascades_list, near_surface_samples, uniform_samples)
+
+			if not no_prune:
+				csg_model = prune_csg_model(csg_model, near_surface_samples, saved_args.loss_metric)
+
 			recon_mesh_list = csg_to_mesh(csg_model, recon_resolution)
 
 			# Skip bad meshes.
@@ -114,7 +119,7 @@ def test_worker(worker_index, devices, model_params, num_acc_points, num_cascade
 	result_queue.put((summed_recon_loss, summed_chamfer_dist, summed_earth_dist, summed_iou, skipped_samples))
 
 
-def test(model_params, num_acc_points, num_cascades, recon_resolution, devices, test_samples, seed=None):
+def test(model_params, num_acc_points, num_cascades, recon_resolution, devices, test_samples, seed=None, no_prune=False):
 	num_samples = len(test_samples)
 	samples_per_gpu = math.ceil(len(test_samples) / len(devices))
 
@@ -130,7 +135,7 @@ def test(model_params, num_acc_points, num_cascades, recon_resolution, devices, 
 
 	# Spawn one worker process per device.
 	result_queue = mp.get_context('spawn').SimpleQueue()
-	mp.spawn(test_worker, args=(devices, model_params, num_acc_points, num_cascades, recon_resolution, sample_splits, seed, result_queue), nprocs=num_workers, join=True)
+	mp.spawn(test_worker, args=(devices, model_params, num_acc_points, num_cascades, recon_resolution, sample_splits, seed, no_prune, result_queue), nprocs=num_workers, join=True)
 
 	# Compute average results.
 	total_recon_loss = 0
@@ -224,8 +229,8 @@ def output_results(num_acc_points, num_cascades, recon_resolution, test_set_path
 
 
 # Test the model and output the results.
-def run_test(model_params, num_acc_points, num_cascades, recon_resolution, devices, test_set_paths, result_file_path=None, seed=None):
-	mean_recon_loss, mean_chamfer_dist, mean_earth_dist, mean_volumetric_iou, total_skipped_samples = test(model_params, num_acc_points, num_cascades, recon_resolution, devices, test_set_paths, seed)
+def run_test(model_params, num_acc_points, num_cascades, recon_resolution, devices, test_set_paths, result_file_path=None, seed=None, no_prune=False):
+	mean_recon_loss, mean_chamfer_dist, mean_earth_dist, mean_volumetric_iou, total_skipped_samples = test(model_params, num_acc_points, num_cascades, recon_resolution, devices, test_set_paths, seed, no_prune)
 	output_results(num_acc_points, num_cascades, recon_resolution, test_set_paths, mean_recon_loss, mean_chamfer_dist, mean_earth_dist, mean_volumetric_iou, total_skipped_samples, result_file_path)
 
 
@@ -255,7 +260,7 @@ def main():
 		exit()
 
 	# Test model.
-	run_test(args.model_params, args.num_acc_points, args.num_cascades, args.recon_resolution, devices, test_set_paths, args.result_file_path, args.seed)
+	run_test(args.model_params, args.num_acc_points, args.num_cascades, args.recon_resolution, devices, test_set_paths, args.result_file_path, args.seed, args.no_prune)
 
 
 if __name__ == '__main__':
