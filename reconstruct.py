@@ -18,7 +18,7 @@ from losses.loss import Loss
 from losses.reconstruction_loss import ReconstructionLoss
 from view_sdf import SdfModelViewer
 from utilities.constants import SEPARATE_PARAMS, INIT_RECON, NEAR_SURFACE_SAMPLE_FACTOR
-from utilities.csg_model import CSGModel, MAX_SDF_VALUE, get_primitive_name, get_operation_name, add_sdf, subtract_sdf
+from utilities.csg_model import CSGModel, MIN_BOUND, MAX_BOUND, MAX_SDF_VALUE, get_primitive_name, get_operation_name, add_sdf, subtract_sdf
 from utilities.data_augmentation import RotationAxis
 from utilities.data_processing import NEAR_SURFACE_FOLDER, SURFACE_FOLDER, UNIFORM_FOLDER
 from utilities.device_utils import get_device
@@ -39,6 +39,7 @@ def options():
 	parser.add_argument('--test_time_optimize', type=int, default=0, help='Number of steps to fine-tune the model on the input before reconstructing it. Only supports SDF dataset directory inputs.')
 	parser.add_argument('--export_model_params', type=str, help='Save the test time optimized model parameters to file.')
 	parser.add_argument('--no_prune', default=False, action='store_true', help='Disable primitive pruning post-processing. By default, primitives that harm or don\'t increase accuracy are omitted.')
+	parser.add_argument('--no_dynamic_min_scale', default=False, action='store_true', help='Disable the minimum primitive scale post-processing. By default, the minimum scale is increased to ensure all primitives are captured by the marching cubes resolution.')
 	parser.add_argument('--num_acc_points', type=int, default=30000, help='Number of points to use when computing accuracy.')
 	parser.add_argument('--recon_resolution', type=int, default=256, help='Voxel resolution to use for the marching cubes algorithm when computing accuracy.')
 	parser.add_argument('--num_view_points', type=int, default=10000, help='Number of points to visualize the output.')
@@ -290,6 +291,20 @@ def prune_csg_model(csg_model, target_samples, loss_metric):
 	return csg_model
 
 
+# Increase the minimum primitive sizes to ensure they are captured by the remesh resolution.
+def apply_dynamic_min_scale(csg_model, recon_resolution):
+	voxel_size = abs(MAX_BOUND - MIN_BOUND) / recon_resolution
+	min_scale = math.sqrt(3) * voxel_size / 2
+
+	for command in csg_model.csg_commands:
+		operation = command['operation weights'].argmax().item()
+
+		if CSGModel.operation_functions[operation] is add_sdf:
+			command['scales'] = command['scales'].clamp(min=min_scale)
+
+	return csg_model
+
+
 # Optimize trained model on a single input shape sample.
 def test_time_optimize(model, input_file, args, saved_args, device, near_surface_samples, uniform_samples, surface_points):
 	# Configure model to train on one input sample.
@@ -327,6 +342,9 @@ def construct_csg_model(model, input_file, args, saved_args, device, init_model_
 
 	if not args.no_prune:
 		csg_model = prune_csg_model(csg_model, near_surface_samples, saved_args.loss_metric)
+
+	if not args.no_dynamic_min_scale:
+		csg_model = apply_dynamic_min_scale(csg_model, args.recon_resolution)
 
 	recon_mesh = csg_to_mesh(csg_model, args.recon_resolution)[0]
 
