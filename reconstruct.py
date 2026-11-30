@@ -340,11 +340,11 @@ def construct_csg_model(model, input_file, args, saved_args, device, init_model_
 	with torch.no_grad():
 		csg_model = model_inference(model, saved_args, init_model_state_dict, prev_cascades_list, near_surface_samples, uniform_samples)
 
-	if not args.no_prune:
-		csg_model = prune_csg_model(csg_model, near_surface_samples, saved_args.loss_metric)
-
 	if not args.no_dynamic_min_scale:
 		csg_model = apply_dynamic_min_scale(csg_model, args.recon_resolution)
+
+	if not args.no_prune:
+		csg_model = prune_csg_model(csg_model, near_surface_samples, saved_args.loss_metric)
 
 	recon_mesh = csg_to_mesh(csg_model, args.recon_resolution)[0]
 

@@ -91,11 +91,11 @@ def test_worker(worker_index, devices, model_params, num_acc_points, num_cascade
 			target_mesh, uniform_samples, near_surface_samples, surface_points = load_mesh_and_samples(sample_file, saved_args, num_acc_points, device)
 			csg_model = model_inference(model, saved_args, init_model_state_dict, prev_cascades_list, near_surface_samples, uniform_samples)
 
-			if not no_prune:
-				csg_model = prune_csg_model(csg_model, near_surface_samples, saved_args.loss_metric)
-
 			if not no_dynamic_min_scale:
 				csg_model = apply_dynamic_min_scale(csg_model, recon_resolution)
+
+			if not no_prune:
+				csg_model = prune_csg_model(csg_model, near_surface_samples, saved_args.loss_metric)
 
 			recon_mesh_list = csg_to_mesh(csg_model, recon_resolution)
 
