@@ -197,7 +197,7 @@ class PointDataset(Dataset):
 		# Augment samples
 		if self.augment_data:
 			# Use one rotation per sample so the SDF samples, surface samples, and cached reconstruction stay aligned.
-			rotations = random_rotation_batch(self.args.rotate_axis, len(batch_idx)).to(self.device) if not self.args.no_rotation else None
+			rotations = random_rotation_batch(self.args.rotate_axis, len(batch_idx), self.args.max_rotation_angle).to(self.device) if not self.args.no_rotation else None
 
 			combined_samples = torch.cat((batch_uniform_samples, batch_near_surface_samples), dim=1)
 			combined_samples = self.__augment_sdf_samples(combined_samples, rotations)

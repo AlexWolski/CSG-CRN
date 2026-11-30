@@ -74,6 +74,7 @@ def get_augment_parser(group_name='AUGMENT SETTINGS', suppress_default=False):
 	parser_group.add_argument('--no_rotation', default=False, action='store_true', help='Disable rotations in data augmentation')
 	parser_group.add_argument('--no_noise', default=False, action='store_true', help='Disable gaussian noise for sample points and distances')
 	parser_group.add_argument('--rotate_axis', default='ALL', type=RotationAxis, choices=list(RotationAxis), help='Axis to rotate around')
+	parser_group.add_argument('--max_rotation_angle', type=float, default=None, help='Maximum rotation on the specified axis(es). Set to None to disable the limitation. Disabled by default.')
 	parser_group.add_argument('--noise_variance', type=float, default=1e-10, help='The variance of the gaussian noise aded to each sample point and distance')
 
 	return parser
@@ -85,9 +86,13 @@ def rotation_to_quat_tensor(rotation):
 
 
 # Generate a random rotation quaternion
-def random_rotation(rotate_axis):
+def random_rotation(rotate_axis, max_rotation_angle=None):
 	# Generate a quaternion with random rotations on all axes
 	if rotate_axis == RotationAxis('ALL'):
+		if max_rotation_angle is not None:
+			direction = Rotation.random().apply([0.0, 0.0, 1.0])
+			return rotation_to_quat_tensor(Rotation.from_rotvec(direction * math.radians(random.uniform(0, max_rotation_angle))))
+
 		random_rot = rotation_to_quat_tensor(Rotation.random())
 		return random_rot
 
@@ -96,15 +101,16 @@ def random_rotation(rotate_axis):
 		rotate_axis = RotationAxis.random_value()
 
 	# Generate a random rotation
-	random_rot = Rotation.from_euler(rotate_axis.value, random.uniform(0, 360), degrees=True)
+	angle = random.uniform(0, 360) if max_rotation_angle is None else random.uniform(-max_rotation_angle, max_rotation_angle)
+	random_rot = Rotation.from_euler(rotate_axis.value, angle, degrees=True)
 	random_rot = rotation_to_quat_tensor(random_rot)
 
 	return random_rot
 
 
 # Generate a random rotation quaternion
-def random_rotation_batch(rotate_axis, batch_size):
-	rotation_list = [random_rotation(rotate_axis) for i in range(batch_size)]
+def random_rotation_batch(rotate_axis, batch_size, max_rotation_angle=None):
+	rotation_list = [random_rotation(rotate_axis, max_rotation_angle) for i in range(batch_size)]
 	return torch.stack(rotation_list, dim=0)
 
 
