@@ -75,6 +75,7 @@ def get_augment_parser(group_name='AUGMENT SETTINGS', suppress_default=False):
 	parser_group.add_argument('--no_noise', default=False, action='store_true', help='Disable gaussian noise for sample points and distances')
 	parser_group.add_argument('--rotate_axis', default='ALL', type=RotationAxis, choices=list(RotationAxis), help='Axis to rotate around')
 	parser_group.add_argument('--max_rotation_angle', type=float, default=None, help='Maximum rotation on the specified axis(es). Set to None to disable the limitation. Disabled by default.')
+	parser_group.add_argument('--rotation_chance', type=float, default=1.0, help='The probability that a sample is rotated, with 0 rotating none and 1 rotating all. All samples are rotated by default.')
 	parser_group.add_argument('--noise_variance', type=float, default=1e-10, help='The variance of the gaussian noise aded to each sample point and distance')
 
 	return parser

@@ -199,6 +199,11 @@ class PointDataset(Dataset):
 			# Use one rotation per sample so the SDF samples, surface samples, and cached reconstruction stay aligned.
 			rotations = random_rotation_batch(self.args.rotate_axis, len(batch_idx), self.args.max_rotation_angle).to(self.device) if not self.args.no_rotation else None
 
+			# If a rotation probability is set, set the identity quaternion on randomly selected samples.
+			if rotations is not None and self.args.rotation_chance < 1.0:
+				non_rotate_mask = torch.rand(len(batch_idx), device=self.device) >= self.args.rotation_chance
+				rotations[non_rotate_mask] = torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.device)
+
 			combined_samples = torch.cat((batch_uniform_samples, batch_near_surface_samples), dim=1)
 			combined_samples = self.__augment_sdf_samples(combined_samples, rotations)
 			batch_uniform_samples = combined_samples[:, :self.num_uniform_samples]
