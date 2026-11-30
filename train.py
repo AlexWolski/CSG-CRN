@@ -1,5 +1,7 @@
 import argparse
+import numpy as np
 import os
+import random
 import signal
 import sys
 import torch
@@ -337,6 +339,8 @@ def main():
 	# Apply supplied seed when available.
 	if getattr(args, 'seed', None) is not None:
 		torch.manual_seed(args.seed)
+		random.seed(args.seed)
+		np.random.seed(args.seed)
 
 	# Parse devices. The first device is used for for storing the network model.
 	devices = get_devices(args.device, cpu_allowed=True)
