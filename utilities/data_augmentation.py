@@ -149,16 +149,15 @@ def __random_noise(tensor, noise_variance):
 # Augment a single SDF sample
 def augment_sample(points, distances, args):
 	augmented_points, augmented_distances = points, distances
-	noise_std = math.sqrt(args.noise_variance)
 
 	# Add noise to the points and distances
 	if not args.no_noise:
-		augmented_points += __random_noise(points_noise, args.noise_variance)
-		augmented_distances += __random_noise(distances_noise, args.noise_variance)
+		augmented_points += __random_noise(points, args.noise_variance)
+		augmented_distances += __random_noise(distances, args.noise_variance)
 
 	# Rotate
-	if not args.no_rotation:
-		rotation_quat = random_rotation(args.rotate_axis).to(augmented_points.device)
+	if not args.no_rotation and torch.rand(1).item() < args.rotation_chance:
+		rotation_quat = random_rotation(args.rotate_axis, args.max_rotation_angle).to(augmented_points.device)
 		augmented_points = rotate_point_cloud(augmented_points, rotation_quat)
 
 	return (augmented_points, augmented_distances)
